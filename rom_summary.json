@@ -1,0 +1,60 @@
+{
+  "axes": {
+    "A1": {
+      "min_mm": 0.78,
+      "max_mm": 6.38,
+      "span_mm": 5.6
+    },
+    "A2": {
+      "min_mm": 0.88,
+      "max_mm": 16.88,
+      "span_mm": 15.999999999999998
+    },
+    "A3": {
+      "min_mm": 0.88,
+      "max_mm": 16.88,
+      "span_mm": 15.999999999999998
+    },
+    "A4": {
+      "min_mm": 0.88,
+      "max_mm": 16.88,
+      "span_mm": 15.999999999999998
+    },
+    "A5": {
+      "min_mm": 0.88,
+      "max_mm": 16.88,
+      "span_mm": 15.999999999999998
+    },
+    "A6": {
+      "min_mm": 8.67,
+      "max_mm": 8.67,
+      "span_mm": 0.0
+    }
+  },
+  "stm32_ranges": {
+    "flex_min": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "flex_max": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "opp_min": null,
+    "opp_max": null
+  },
+  "suggested_linear_map": {
+    "A1_thumb_flex": "mm = min1 + u_T * (max1 - min1)",
+    "A2_index": "mm = min2 + u_I * (max2 - min2)",
+    "A3_middle": "mm = min3 + u_M * (max3 - min3)",
+    "A4_ring": "mm = min4 + u_R * (max4 - min4)",
+    "A5_pinky": "mm = min5 + u_P * (max5 - min5)",
+    "A6_opposition": "mm = min6 + u_OPP * (max6 - min6)"
+  }
+}

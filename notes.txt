@@ -1,0 +1,5 @@
+1. Control through buttons (start/stop)
+2. angle averaging (for diff positions)
+3. triangulate distance from 3 points
+4. Return to homing open when no human hand detected
+

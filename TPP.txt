@@ -1,0 +1,252 @@
+import socket, time, math, logging, os
+
+# ===== retained vars =====
+HOST = '169.254.164.187'
+PORT = 5890
+history = "none"
+current = ""
+speed = '50'
+acceleration = '300'
+distance = '0'
+
+logging.basicConfig(filename='display_test.log', level=logging.INFO,
+                    format='%(asctime)s - %(levelname)s - %(message)s')
+
+# --- stream controls (single-point queue) ---
+STREAM_HZ    = 10          # feed rate (raise if queue starves)
+QUEUE_DEPTH  = 35          # planner look-ahead target
+TAG_SPACE    = 100         # 00..99
+
+# PTP signature mapping (TPP)
+VEL        = max(1, min(100, int(speed)))   # %
+ACC_MS     = max(50, int(acceleration))     # ms to top speed
+BLEND_PCT  = 100
+DISABLE_PRECISE = True                      # True => allow blending
+
+# ---- REQUIRED: reference TCP pose (Base frame) ----
+# Set this to a known-safe absolute TCP pose: [x(mm), y(mm), z(mm), rx(deg), ry(deg), rz(deg)]
+POSE_REF = None
+# Example (EDIT THESE FOR YOUR CELL!):
+# POSE_REF = [400.0, 0.0, 350.0, 180.0, 0.0, 180.0]
+
+# ---- SAFE offset limits around POSE_REF ----
+# We’ll generate a small Lissajous around the reference pose to make blending visible.
+MAX_DXYZ_MM = [20.0, 20.0, 20.0]  # max +/- offset for X Y Z (mm)
+MAX_DANG_DEG = [3.0, 3.0, 3.0]    # max +/- for rx ry rz (deg)
+
+# --- logging to CSV ---
+LOG_CSV          = "queue_depth_log.csv"
+LOG_PERIOD_S     = 0.05
+LOG_FLUSH_EVERY  = 20
+
+# ==== protocol ====
+def xor_checksum_string(s: str) -> int:
+    x = 0
+    for ch in s: x ^= ord(ch)
+    return x
+
+def tmsct(script_id: str, cmd: str) -> str:
+    data = f"{script_id},{cmd}"
+    base = f"TMSCT,{len(data.encode('utf-8'))},{data},"
+    return f"${base}*{xor_checksum_string(base):02X}\r\n"
+
+def tmsta_listen() -> str:
+    base = "TMSTA,2,00,"
+    return f"${base}*{xor_checksum_string(base):02X}\r\n"
+
+def tmsta_tag_query(tag_mod_100: int) -> str:
+    tag = int(tag_mod_100) % TAG_SPACE
+    data = f"01,{tag:02d}"
+    base = f"TMSTA,{len(data)},{data},"
+    return f"${base}*{xor_checksum_string(base):02X}\r\n"
+
+def recv_line(sock: socket.socket, timeout=1.0) -> str:
+    sock.settimeout(timeout); buf = bytearray()
+    while True:
+        try:
+            b = sock.recv(1)
+            if not b: return buf.decode(errors="replace").strip() if buf else ""
+            buf += b
+            if buf.endswith(b"\r\n"): return buf.decode(errors="replace").strip()
+        except socket.timeout:
+            return buf.decode(errors="replace").strip() if buf else ""
+
+# ==== helpers ====
+def stop_and_clear(sock):
+    sock.sendall(tmsct("CLR", "StopAndClearBuffer()").encode("utf-8"))
+    recv_line(sock, 0.5)
+
+def sendcommand(sock, cmd_text: str, script_id="1"):
+    pkt = tmsct(script_id, cmd_text)
+    sock.sendall(pkt.encode("utf-8"))
+    return recv_line(sock, 1.5)
+
+# ==== generator (Cartesian) & builders ====
+def clamp_pose(p):
+    # clamp offsets relative to POSE_REF (not absolute workspace limits)
+    dx = max(-MAX_DXYZ_MM[0], min(MAX_DXYZ_MM[0], p[0] - POSE_REF[0]))
+    dy = max(-MAX_DXYZ_MM[1], min(MAX_DXYZ_MM[1], p[1] - POSE_REF[1]))
+    dz = max(-MAX_DXYZ_MM[2], min(MAX_DXYZ_MM[2], p[2] - POSE_REF[2]))
+    drx = max(-MAX_DANG_DEG[0], min(MAX_DANG_DEG[0], p[3] - POSE_REF[3]))
+    dry = max(-MAX_DANG_DEG[1], min(MAX_DANG_DEG[1], p[4] - POSE_REF[4]))
+    drz = max(-MAX_DANG_DEG[2], min(MAX_DANG_DEG[2], p[5] - POSE_REF[5]))
+    return [
+        POSE_REF[0] + dx,
+        POSE_REF[1] + dy,
+        POSE_REF[2] + dz,
+        POSE_REF[3] + drx,
+        POSE_REF[4] + dry,
+        POSE_REF[5] + drz,
+    ]
+
+def next_target(t):
+    """
+    Multi-axis Lissajous around POSE_REF so blending is obvious.
+    Units: mm for xyz, deg for rx/ry/rz (TM PTP convention).
+    """
+    # amplitudes (do NOT exceed MAX_DXYZ/MM or MAX_DANG/DEG; they are further clamped)
+    Ax, Ay, Az = (0.9*MAX_DXYZ_MM[0], 0.9*MAX_DXYZ_MM[1], 0.9*MAX_DXYZ_MM[2])
+    Arx, Ary, Arz = (0.9*MAX_DANG_DEG[0], 0.9*MAX_DANG_DEG[1], 0.9*MAX_DANG_DEG[2])
+
+    # frequencies (Hz) and phases (rad) — slight differences to avoid synchronous reversals
+    fx, fy, fz = 0.30, 0.37, 0.25
+    frx, fry, frz = 0.20, 0.33, 0.27
+    px, py, pz = 0.0, 1.2, 2.1
+    prx, pry, prz = 0.4, 1.0, 1.7
+
+    x  = POSE_REF[0] + Ax  * math.sin(2*math.pi*fx  * t + px)
+    y  = POSE_REF[1] + Ay  * math.sin(2*math.pi*fy  * t + py)
+    z  = POSE_REF[2] + Az  * math.sin(2*math.pi*fz  * t + pz)
+    rx = POSE_REF[3] + Arx * math.sin(2*math.pi*frx * t + prx)
+    ry = POSE_REF[4] + Ary * math.sin(2*math.pi*fry * t + pry)
+    rz = POSE_REF[5] + Arz * math.sin(2*math.pi*frz * t + prz)
+
+    return clamp_pose([x, y, z, rx, ry, rz])
+
+def build_tpp_single(pose, tag_mod_100, name):
+    arr = ",".join(str(float(v)) for v in pose)
+    return (
+        f"ChangeBase(\"RobotBase\")\r\n"
+        f"ChangeTCP(\"NOTOOL\")\r\n"
+        f"float[] {name} = {{{arr}}}\r\n"
+        f'PTP("TPP", {name}, {VEL}, {ACC_MS}, {BLEND_PCT}, {"true" if DISABLE_PRECISE else "false"})\r\n'
+        f"QueueTag({tag_mod_100 % TAG_SPACE}, 0)"
+    )
+
+def build_wait_for(tag_mod_100):
+    return f"WaitQueueTag({tag_mod_100 % TAG_SPACE}, 20000)"
+
+# ==== CSV logger ====
+def csv_open(path):
+    new_file = not os.path.exists(path)
+    f = open(path, "a", buffering=1)
+    if new_file:
+        f.write("ts_iso,t_rel_s,inflight_depth,last_tag_mod100,stream_hz,vel_pct,acc_ms,queue_depth_setting\n")
+    return f
+
+def csv_log(f, t0, inflight_depth, last_tag_mod100):
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()) + f".{int((time.time()%1)*1000):03d}Z"
+    t_rel = time.perf_counter() - t0
+    f.write(f"{ts},{t_rel:.3f},{inflight_depth},{last_tag_mod100:02d},{STREAM_HZ},{VEL},{ACC_MS},{QUEUE_DEPTH}\n")
+
+# ==== main ====
+def main():
+    print("--- TMflow Single-Point Queue Stream (TPP + CSV) ---")
+    if not isinstance(POSE_REF, list) or len(POSE_REF) != 6:
+        print("POSE_REF is not set. Edit POSE_REF to a safe absolute TCP pose [x,y,z,rx,ry,rz] (mm,deg). Aborting.")
+        return
+
+    csvf = None
+    try:
+        csvf = csv_open(LOG_CSV)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.connect((HOST, PORT))
+            print(f"Connected to {HOST}:{PORT}")
+
+            s.sendall(tmsta_listen().encode("utf-8"))
+            resp = recv_line(s, 2.0); print("TMSTA:", resp)
+            if not (resp.startswith("$TMSTA") and "true,Listen" in resp):
+                print("Listen node not ready."); return
+
+            stop_and_clear(s)
+
+            print("\n--- Streaming TPP single points (queue=one-by-one) ---")
+            dt_emit = 1.0 / STREAM_HZ
+            t0 = time.perf_counter()
+            next_emit = t0
+
+            # ring-buffer style queue tracking (no Python list)
+            head = 0     # next tag index to send (raw)
+            tail = 0     # oldest unfinished tag (raw)
+            def depth(): return head - tail
+            def tag_m100(i): return i % TAG_SPACE
+
+            # CSV sampling
+            next_log = t0
+            writes_since_flush = 0
+
+            while True:  # Ctrl+C to stop
+                now = time.perf_counter()
+
+                # emit at fixed rate while keeping QUEUE_DEPTH
+                if now >= next_emit and depth() < QUEUE_DEPTH:
+                    t = now - t0
+                    pose = next_target(t)
+                    tag = tag_m100(head)
+                    script = build_tpp_single(pose, tag, name=f"p{head}")
+                    resp = sendcommand(s, script, script_id=f"P{head}")
+                    if "ERROR" in resp or "CPERR" in resp:
+                        time.sleep(0.02)  # tiny backoff if controller complains
+                    head += 1
+                    next_emit += dt_emit
+
+                # retire oldest finished tag to free queue capacity
+                if depth() > 0:
+                    s.sendall(tmsta_tag_query(tag_m100(tail)).encode("utf-8"))
+                    done = ",true" in recv_line(s, 0.2)
+                    if done:
+                        tail += 1
+
+                # CSV sample
+                if now >= next_log:
+                    last_tag = tag_m100(head - 1) if head > 0 else 0
+                    csv_log(csvf, t0, depth(), last_tag)
+                    writes_since_flush += 1
+                    if writes_since_flush >= LOG_FLUSH_EVERY:
+                        csvf.flush(); writes_since_flush = 0
+                    next_log += LOG_PERIOD_S
+
+                # simple status
+                if int((now - t0) * 2) % 10 == 0:
+                    print(f"\rIn-flight: {depth():02d}  last tag: {tag_m100(head-1):02d}  Hz:{STREAM_HZ}", end="")
+
+                time.sleep(0.001)
+
+    except KeyboardInterrupt:
+        print("\n\nStopping stream… sending final wait.")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+                s2.connect((HOST, PORT))
+                last_tag = (max(0, (head - 1))) % TAG_SPACE
+                s2.sendall(tmsct("WAITF", build_wait_for(last_tag)).encode("utf-8"))
+                recv_line(s2, 1.0)
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"\nError: {e}")
+    finally:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s3:
+                s3.connect((HOST, PORT))
+                s3.sendall(tmsct("EXIT", "ScriptExit()").encode("utf-8"))
+        except Exception:
+            pass
+        try:
+            if csvf: csvf.close()
+            print(f"\nQueue depth log saved to: {os.path.abspath(LOG_CSV)}")
+        except Exception:
+            pass
+
+if __name__ == "__main__":
+    main()

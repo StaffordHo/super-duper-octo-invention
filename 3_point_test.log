@@ -1,0 +1,6 @@
+2025-10-13 13:57:17,474 - ERROR - A fatal error occurred.
+Traceback (most recent call last):
+  File "C:\STM32\pvt.py", line 94, in main
+    print(f"  Received: {s.recv(1024).decode().strip()}")
+                         ^^^^^^^^^^^^
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine

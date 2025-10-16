@@ -1,0 +1,26 @@
+{
+  "axis6": {
+    "min_mm": 655.19,
+    "max_mm": 655.3100000000001,
+    "span_mm": 0.12000000000000455
+  },
+  "stm32_ranges": {
+    "flex_min": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "flex_max": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "opp_min": null,
+    "opp_max": null
+  },
+  "suggested_linear_map": "A6_mm = min6 + u_OPP * (max6 - min6)"
+}

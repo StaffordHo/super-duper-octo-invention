@@ -1,0 +1,7 @@
+t_s,axis,dir,tgt_mm,pos_mm,current_mA,why,stm_T,stm_I,stm_M,stm_R,stm_P,stm_OPP
+1.151,0,out,9.675,0.000,3,settled,,,,,,
+1.807,0,out,10.475,0.000,-8,settled,,,,,,
+2.463,0,out,11.275,0.000,5,settled,,,,,,
+3.119,0,out,12.075,0.000,81,settled,,,,,,
+3.487,0,out,12.875,655.310,985,current_limit,,,,,,
+3.551,0,in,8.075,655.190,985,current_limit,,,,,,
